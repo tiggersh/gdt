@@ -273,7 +273,7 @@ summary { cursor: pointer; color: var(--muted); }
 <main>
   <header>
     <b>SH GRIP<span class="L"> PRO</span></b>
-    <small>V2.1.0</small>
+    <small>V2.1.1</small>
   </header>
   <div id="app"></div>
 </main>
@@ -800,7 +800,7 @@ function home() {
     </div>
 
     <section>
-      <h2>${hs.length ? '훈련 준비 완료' : '훈련 상태 확인'}</h2>
+      <h2>${hs.length ? '훈련 시작 가능' : '훈련 상태 확인'}</h2>
 
       <p class="muted">
         완전히 닫힌 횟수만 기록하세요.
@@ -2425,6 +2425,727 @@ function legacy() {
     render();
   }
 }
+
+/* =====================================================
+   V2.1.1 업데이트
+   회복 관리 및 수행 능력 진단 개선
+===================================================== */
+
+function lastDiagnosis(h) {
+  return d.history.find(e =>
+    !e.legacy &&
+    e.diagnosis &&
+    (
+      e.results.some(r =>
+        r.h === h && r.kind === 'diagnosis'
+      ) ||
+      e.stopped?.[h]
+    )
+  );
+}
+
+function sameDay(t) {
+  return dateKey(t) === dateKey(NOW());
+}
+
+/* 진단 실패 또는 상위 확인 당일 추가 훈련 제한 */
+
+function diagnosticBlock(h) {
+  const e = lastDiagnosis(h);
+
+  return !!(
+    e &&
+    sameDay(e.time) &&
+    (
+      e.mode === 'upper' ||
+      e.stop === 'failure' ||
+      e.stopped?.[h]
+    )
+  );
+}
+
+/* 진단을 첫 번째 훈련 세트로 인정 */
+
+function introFor(h) {
+  const e = d.history.find(e =>
+    !e.legacy &&
+    (
+      e.results.some(r => r.h === h) ||
+      e.stopped?.[h]
+    )
+  );
+
+  const r = e?.results.find(r =>
+    r.h === h && r.kind === 'diagnosis'
+  );
+
+  if (
+    !r ||
+    !sameDay(e.time) ||
+    diagnosticBlock(h) ||
+    r.value < 3 ||
+    d.hands[h].bridge ||
+    r.weight !== d.weights[d.hands[h].idx]
+  ) {
+    return null;
+  }
+
+  return {
+    time: e.time,
+    value: r.value,
+    uncertain: !e.stop && r.value < 12
+  };
+}
+
+/* 상위 저항 수행 능력 확인 */
+
+function upperFor(h) {
+  const e = lastDiagnosis(h);
+
+  const r = e?.results.find(r =>
+    r.h === h && r.kind === 'diagnosis'
+  );
+
+  const i = d.hands[h].idx;
+
+  return r &&
+    e.mode !== 'upper' &&
+    r.value === 12 &&
+    e.stop !== 'failure' &&
+    d.diagnosed[h] &&
+    !d.diagnosisBlocked[h] &&
+    !d.hands[h].bridge &&
+    r.weight === d.weights[i] &&
+    i < d.weights.length - 1 &&
+    age(h) < 30
+    ? {
+        idx: i + 1,
+        time: e.time
+      }
+    : null;
+}
+
+/* =====================================================
+   01. 회복 시간 강제 제한 해제
+===================================================== */
+
+eligible = function(h) {
+  return !storageBlocked &&
+    d.diagnosed[h] &&
+    !d.paused[h] &&
+    !d.diagnosisBlocked[h] &&
+    !diagnosticBlock(h) &&
+    age(h) < 30;
+};
+
+readyText = function(h) {
+  if (d.paused[h]) {
+    return '중단 상태 · 설정 확인';
+  }
+
+  if (d.diagnosisBlocked[h] || !d.diagnosed[h]) {
+    return '수행 능력 진단 필요';
+  }
+
+  if (diagnosticBlock(h)) {
+    return '오늘 추가 훈련 생략';
+  }
+
+  if (age(h) >= 30) {
+    return '재진단 필요';
+  }
+
+  if (introFor(h)) {
+    return '진단 완료 · 추가 1세트 가능';
+  }
+
+  if (restMs(h) > 0) {
+    return '권장 회복 중 · 훈련 가능';
+  }
+
+  return age(h) >= 7
+    ? '복귀 훈련'
+    : '훈련 가능';
+};
+
+/* =====================================================
+   02. 훈련 시작 방식 개선
+===================================================== */
+
+start = function() {
+  let hs = H.filter(eligible);
+
+  if (!hs.length) return;
+
+  const intro = {};
+  const comeback = {};
+
+  for (const h of hs) {
+    const a = introFor(h);
+
+    if (a) {
+      intro[h] = a;
+    }
+  }
+
+  const early = hs.filter(h =>
+    !intro[h] && restMs(h) > 0
+  );
+
+  const uncertain = hs.filter(h =>
+    intro[h]?.uncertain
+  );
+
+  /* 기존 버전 진단 기록 확인 */
+
+  if (
+    uncertain.length &&
+    !confirm(
+      uncertain.map(h => names[h]).join(', ') +
+      ': 이전 진단의 종료 사유가 없습니다.\n\n' +
+      '통증이나 닫힘 실패 없이 종료했을 때만 ' +
+      '추가 세트를 진행하세요.\n\n' +
+      '계속할까요?'
+    )
+  ) {
+    return;
+  }
+
+  /* 권장 회복 시간 미경과 안내 */
+
+  if (early.length) {
+    const msg = early.map(h =>
+      names[h] + ': ' +
+      remain(restMs(h)) +
+      (
+        sameDay(last(h))
+          ? ' (당일 반복 훈련)'
+          : ''
+      )
+    ).join('\n');
+
+    if (!confirm(
+      '권장 회복 시간이 남았습니다.\n\n' +
+      msg +
+      '\n\n충분한 회복을 권장합니다.' +
+      '\n그래도 훈련을 시작할까요?'
+    )) {
+
+      /* 취소 시 회복이 완료된 손만 진행 */
+
+      hs = hs.filter(h => !early.includes(h));
+
+      if (!hs.length) return;
+    }
+  }
+
+  const ps = hs.map(h => {
+
+    /* 진단 당일은 메인 1세트만 추가 */
+
+    if (intro[h]) {
+      const p = plan(h);
+
+      const prep = p.filter(r =>
+        r.kind === 'prep' ||
+        (
+          r.kind === 'warm' &&
+          NOW() - intro[h].time > 1800000
+        )
+      );
+
+      const main = p.find(r =>
+        r.kind === 'main'
+      );
+
+      return [...prep, main];
+    }
+
+    /* 기존 복귀 훈련 유지 */
+
+    const c = comebackState(h);
+
+    if (c) {
+      comeback[h] = c;
+    }
+
+    return plan(h, c || d.hands[h]);
+  });
+
+  const steps = [];
+
+  /* 좌우 교대 훈련 */
+
+  for (
+    let i = 0;
+    i < Math.max(...ps.map(p => p.length));
+    i++
+  ) {
+    for (const p of ps) {
+      if (p[i]) {
+        steps.push(p[i]);
+      }
+    }
+  }
+
+  const x = copy(d);
+
+  x.session = {
+    steps,
+    planned: copy(steps),
+    pos: 0,
+    results: [],
+
+    adjusted: {
+      L: false,
+      R: false
+    },
+
+    stopped: {
+      L: false,
+      R: false
+    },
+
+    restUntil: 0,
+    lastDone: {},
+    time: NOW(),
+    before: copy(d.hands),
+    comeback,
+    intro
+  };
+
+  if (commit(x)) {
+    render();
+  }
+};
+
+/* =====================================================
+   03. 진단 후 추가 훈련 휴식
+===================================================== */
+
+const v210Advance = advance;
+
+advance = function(s, previous) {
+  v210Advance(s, previous);
+
+  const next = s.steps[s.pos];
+
+  if (
+    next &&
+    next.kind !== 'prep' &&
+    s.intro?.[next.h]
+  ) {
+    s.restUntil = Math.max(
+      s.restUntil,
+      s.intro[next.h].time + 180000
+    );
+  }
+};
+
+/* =====================================================
+   04. 진단 당일 성장 평가
+===================================================== */
+
+const v210Progress = progress;
+
+progress = function(h, s, st, maxIdx) {
+  const a = s.intro?.[h];
+
+  if (!a) {
+    return v210Progress(h, s, st, maxIdx);
+  }
+
+  const rs = s.results.filter(r =>
+    r.h === h
+  );
+
+  if (
+    !s.stopped[h] &&
+    !s.adjusted[h] &&
+    rs.some(r => r.kind === 'main') &&
+    rs.every(r => r.value === r.original)
+  ) {
+    st.streak = 0;
+    st.miss = 0;
+
+    return '진단 ' + a.value +
+      '회(별도 기록) + 추가 훈련 완료 · 목표 유지';
+  }
+
+  return '진단 ' + a.value +
+    '회(별도 기록) · ' +
+    v210Progress(h, s, st, maxIdx);
+};
+
+/* =====================================================
+   05. 수행 능력 진단 화면 개선
+===================================================== */
+
+diagnosis = function() {
+
+  const options = n =>
+    '<option value="">선택</option>' +
+    Array.from(
+      { length: n + 1 },
+      (_, i) =>
+        `<option value="${i}">${i}</option>`
+    ).join('');
+
+  $('app').innerHTML = `
+
+    <h1>수행 능력 진단</h1>
+
+    <section>
+      <p>
+        맨손 10회, 가능한 경우 한 단계 낮은
+        저항 5회로 준비한 뒤 2~3분 휴식하세요.
+      </p>
+
+      <p class="muted">
+        기본 진단은 최대 12회입니다.
+        완전히 닫힌 횟수만 기록하고
+        닫히지 않거나 자세가 무너지면 종료하세요.
+        통증이 있으면 중단하세요.
+      </p>
+    </section>
+
+    ${H.map(h => {
+
+      const e = lastDiagnosis(h);
+      const u = upperFor(h);
+      const today = e && sameDay(e.time);
+
+      return `
+
+        <section>
+
+          <h2 class="${h}">
+            ${names[h]}
+          </h2>
+
+          ${d.paused[h]
+            ? `
+              <p>
+                설정에서 중단 상태를 확인하세요.
+              </p>
+            `
+
+            : today
+              ? `
+                <p>
+                  오늘 진단을 완료했습니다.
+                  재진단 및 상위 저항 확인은
+                  다른 날 진행하세요.
+                </p>
+              `
+
+              : `
+
+                ${restMs(h) > 0
+                  ? `
+                    <p class="notice">
+                      권장 회복 ${remain(restMs(h))}
+                    </p>
+                  `
+                  : ''
+                }
+
+                <label>
+                  진단 저항
+
+                  <select id="test${h}">
+
+                    ${d.weights.map((w, i) => `
+
+                      <option
+                        value="${i}"
+                        ${i === d.hands[h].idx
+                          ? 'selected'
+                          : ''
+                        }
+                      >
+                        ${w}kg
+                      </option>
+
+                    `).join('')}
+
+                  </select>
+                </label>
+
+                <label>
+                  실제 성공 횟수
+
+                  <select id="count${h}">
+                    ${options(12)}
+                  </select>
+                </label>
+
+                <label>
+                  종료 이유
+
+                  <select id="stop${h}">
+
+                    <option value="">
+                      선택
+                    </option>
+
+                    <option value="planned">
+                      실패 없이 종료
+                    </option>
+
+                    <option value="failure">
+                      닫힘 실패 또는 자세 무너짐
+                    </option>
+
+                  </select>
+
+                </label>
+
+                <button
+                  class="primary"
+                  onclick="diagnose('${h}')"
+                >
+                  기본 진단 결과 적용
+                </button>
+
+                ${u ? `
+
+                  <hr>
+
+                  <h3>
+                    상위 저항 확인 (선택)
+                  </h3>
+
+                  <p>
+                    ${d.weights[u.idx]}kg · 최대 6회.
+                    닫히지 않으면 즉시 종료하세요.
+                    충분히 회복한 날에 기본 진단
+                    대신 실시하세요.
+                  </p>
+
+                  <label>
+                    실제 성공 횟수
+
+                    <select id="upper${h}">
+                      ${options(6)}
+                    </select>
+
+                  </label>
+
+                  <button
+                    onclick="diagnose('${h}', true)"
+                  >
+                    상위 확인 결과 적용
+                  </button>
+
+                ` : ''}
+
+                <div class="actions">
+
+                  <button
+                    class="danger"
+                    onclick="diagnosisPain('${h}')"
+                  >
+                    통증 발생
+                  </button>
+
+                </div>
+
+              `
+          }
+
+          ${!d.paused[h] && today && u
+
+            ? `
+              <p class="muted">
+                다른 날 ${d.weights[u.idx]}kg
+                상위 확인 가능
+              </p>
+            `
+
+            : ''
+          }
+
+        </section>
+
+      `;
+
+    }).join('')}
+
+    <button
+      class="primary"
+      onclick="go('home')"
+    >
+      홈으로
+    </button>
+
+  `;
+};
+
+/* =====================================================
+   06. 수행 능력 진단 결과 처리
+===================================================== */
+
+diagnose = function(h, upper = false) {
+
+  if (d.paused[h]) return;
+
+  const e = lastDiagnosis(h);
+
+  if (e && sameDay(e.time)) {
+    return alert(
+      '오늘 진단은 이미 완료했습니다.'
+    );
+  }
+
+  const u = upper ? upperFor(h) : null;
+
+  if (upper && !u) return;
+
+  const v = $(
+    upper
+      ? 'upper' + h
+      : 'count' + h
+  ).value;
+
+  const idx = upper
+    ? u.idx
+    : Number($('test' + h).value);
+
+  const stop = upper
+    ? 'check'
+    : $('stop' + h).value;
+
+  const n = Number(v);
+  const cap = upper ? 6 : 12;
+
+  if (
+    v === '' ||
+    !int(n, 0, cap) ||
+    !int(idx, 0, d.weights.length - 1) ||
+    (
+      !upper &&
+      !['planned', 'failure'].includes(stop)
+    )
+  ) {
+    return alert(
+      '실제 성공 횟수와 종료 이유를 선택하세요.'
+    );
+  }
+
+  const x = copy(d);
+
+  x.lastLoad[h] = NOW();
+
+  x.history.unshift({
+
+    time: NOW(),
+
+    diagnosis: true,
+
+    mode: upper
+      ? 'upper'
+      : 'base',
+
+    stop,
+
+    results: [{
+      h,
+      kind: 'diagnosis',
+      idx,
+      weight: x.weights[idx],
+      value: n,
+      original: cap
+    }]
+
+  });
+
+  /* 상위 저항 확인 결과 */
+
+  if (upper) {
+
+    const s = newHand(idx - 1, 9);
+
+    if (n >= 6) {
+
+      /* 상위 저항 기반 훈련 */
+
+      x.hands[h] = newHand(idx, 4);
+
+    } else {
+
+      /* 기존 저항 유지 및 브릿지 적용 */
+
+      if (n >= 3) {
+        s.bridge = n >= 5 ? 2 : 1;
+      }
+
+      x.hands[h] = s;
+
+    }
+
+    x.diagnosed[h] = true;
+    x.diagnosisBlocked[h] = false;
+
+  } else {
+
+    /* 기본 진단 결과 */
+
+    x.hands[h] = newHand(
+
+      n < 3
+        ? Math.max(0, idx - 1)
+        : idx,
+
+      Math.max(
+        1,
+        Math.floor(n * 0.75)
+      )
+
+    );
+
+    x.diagnosed[h] = n >= 3;
+    x.diagnosisBlocked[h] = n < 3;
+
+  }
+
+  x.ready = H.some(k =>
+    x.diagnosed[k]
+  );
+
+  if (commit(x)) {
+
+    alert(
+
+      n < 3 && !upper
+
+        ? (
+            idx
+
+              ? '회복 후 한 단계 낮춰 재진단하세요.'
+
+              : '더 낮은 저항을 권장합니다.'
+          )
+
+        : '다음 목표: ' +
+          targetText(x.hands[h]) +
+          '\n\n' +
+
+          (
+            upper || stop === 'failure'
+
+              ? '오늘은 추가 훈련을 생략하세요.'
+
+              : '3분 이상 휴식 후 홈에서 ' +
+                '추가 1세트를 할 수 있습니다.'
+          )
+
+    );
+
+    render();
+
+  }
+};
 
 /* =====================================================
    19. 앱 실행
